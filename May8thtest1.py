@@ -1,0 +1,788 @@
+import numpy as np
+from scipy.signal import convolve2d
+import matplotlib.pyplot as plt
+
+# Grid and time
+N = 125
+timesteps = 6000
+graph_steps = list(range(0, 6000, 500))
+spatial_plot_steps = [500, 1500, 3000, 4500, 5999]
+dt = 1.0
+
+# Cell states
+EMPTY, CYANO, HET, NITROSO, DENO, DORMANT_CYANO, NITOX, DORMANT_DENO, ALGAE, DORMANT_ALGAE, ACTINO, ALPHA, CILIAD = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+
+# Initialize bacteria grid
+bacteria = np.zeros((N, N), dtype=int)
+
+# Define inert patches (10% of grid, ~1563 cells)
+np.random.seed(42)
+inert_mask = np.zeros((N, N), dtype=bool)
+num_inert_cells = int(0.1 * N * N)
+inert_indices = np.random.choice(N * N, num_inert_cells, replace=False)
+inert_mask.flat[inert_indices] = True
+
+# Define soil zone (rows 115–124)
+soil_zone = np.zeros((N, N), dtype=bool)
+soil_zone[115:125, :] = True
+inert_mask[soil_zone] = True
+
+# Define depth layers (0–3)
+depth_layer = np.zeros((N, N), dtype=int)
+depth_layer[0:42, :] = 0
+depth_layer[42:84, :] = 1
+depth_layer[84:115, :] = 2
+depth_layer[115:125, :] = 3
+
+# Initialize bacteria in non-inert areas
+bacteria[57:62, 57:62] = CYANO
+bacteria[85:90, 85:90] = ALGAE
+bacteria[12:17, 12:17] = HET
+bacteria[25:30, 25:30] = HET
+bacteria[115:120, 0:5] = HET
+bacteria[115:120, 120:125] = HET
+bacteria[24, 24] = NITROSO
+bacteria[37, 37] = DENO
+bacteria[100, 25] = DENO
+bacteria[18, 100] = DENO
+bacteria[26, 26] = NITOX
+bacteria[105, 105] = ALPHA
+bacteria[7:12, 7:12] = CILIAD
+
+# Set bacteria in inert areas to EMPTY
+bacteria[inert_mask] = EMPTY
+
+# Verify NITROSO and NITOX initial positions
+if inert_mask[24, 24]:
+    print("Warning: NITROSO initial position [24, 24] is an inert cell. Adjusting position.")
+    bacteria[23, 23] = NITROSO
+    bacteria[24, 24] = EMPTY
+if inert_mask[26, 26]:
+    print("Warning: NITOX initial position [26, 26] is an inert cell. Adjusting position.")
+    bacteria[25, 25] = NITOX
+    bacteria[26, 26] = EMPTY
+
+# Environment
+light = np.ones((N, N))
+co2 = np.full((N, N), 0.05)
+organic = np.zeros((N, N))
+dom_refractory = np.zeros((N, N))
+oxygen = np.zeros((N, N))
+oxygen[30:42, 30:42] = 0.00005
+oxygen[93:105, 18:30] = 0.00005
+oxygen[12:24, 93:105] = 0.00005
+ammonia = np.zeros((N, N))
+ammonia[24:28, 24:28] = 0.003
+nitrite = np.zeros((N, N))
+nitrate = np.zeros((N, N))
+nitrate[37:41, 37:41] = 0.002
+nitrate[100:104, 25:29] = 0.002
+nitrate[18:22, 100:104] = 0.002
+ph = np.full((N, N), 7.0)
+dormant_steps = np.zeros((N, N), dtype=int)
+high_substrate_steps = np.zeros((N, N), dtype=int)
+biofilm = np.zeros((N, N), dtype=int)
+memory = np.zeros((N, N))
+low_oxygen_steps = np.zeros((N, N), dtype=int)
+
+# Micronutrient field
+micronutrient = np.full((N, N), 0.00001)
+micronutrient[24:28, 24:28] = 0.0002
+micronutrient[37:41, 37:41] = 0.0002
+micronutrient[100:104, 25:29] = 0.0002
+micronutrient[18:22, 100:104] = 0.0002
+D_micronutrient = 0.01
+
+# Siderophore field
+siderophore = np.zeros((N, N))
+
+# Metal memory field
+metal_memory = np.zeros((N, N))
+metal_memory_threshold = 0.0001
+
+# Micronutrient thresholds
+required_threshold = {
+    HET: 0.000002,
+    NITROSO: 0.000003,
+    NITOX: 0.000004,
+    DENO: 0.000005,
+}
+scaling_factor = 2000
+
+# Boost initial CO₂
+co2[57:62, 57:62] += 0.01
+co2[85:90, 85:90] += 0.03
+
+# TFT harmonic pulses setup
+fibonacci = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233]
+f_n = np.array(fibonacci) / np.sum(fibonacci)
+A_0 = 0.5
+T = 200
+
+# Define harmonic pulse function
+def harmonic_pulse(t):
+    pulse = np.zeros((N, N))
+    for f in f_n:
+        pulse += A_0 * np.sin(2 * np.pi * f * t / T)
+    return pulse / len(f_n)
+
+# ContrastIndex tracking
+contrast_cyano = []
+contrast_algae = []
+contrast_het = []
+contrast_nitroso = []
+contrast_nitox = []
+contrast_deno = []
+contrast_actino = []
+contrast_alpha = []
+contrast_ciliad = []
+contrast_organic = []
+contrast_ammonia = []
+contrast_nitrite = []
+contrast_nitrate = []
+contrast_oxygen = []
+contrast_co2 = []
+
+# Lists to store population data for graphing
+graph_data = {
+    'CYANO': [],
+    'ALGAE': [],
+    'HET': [],
+    'NITROSO': [],
+    'NITOX': [],
+    'DENO': [],
+    'ACTINO': [],
+    'ALPHA': [],
+    'CILIAD': [],
+    'Steps': []
+}
+
+# Dictionary to store bacteria grids for spatial plotting
+spatial_data = {step: [] for step in spatial_plot_steps}
+
+# List to store log messages
+log_messages = []
+
+# Parameters
+photo_rate = 0.003
+sugar_yield_cyano = 0.3
+sugar_yield_algae = 0.4
+dom_lability_cyano = 0.9
+dom_lability_algae = 0.4
+respiration_rate = 0.005
+ammonia_release = 0.06
+oxidation_rate = 0.001
+growth_threshold_cyano = 0.001
+growth_threshold_algae = 0.0012
+growth_threshold_het = 0.005
+growth_threshold_nitroso = 0.0002
+growth_threshold_nitox = 0.0002
+growth_threshold_deno = 0.00008
+growth_threshold_actino = 0.0003
+growth_threshold_alpha = 0.0003
+spread_chance_cyano = 0.070  # Increased from 0.060
+spread_chance_algae = 0.220  # Increased from 0.200
+spread_chance = 0.002
+spread_chance_deno = 0.008
+spread_chance_het = 0.0003  # Reduced from 0.0005
+spread_chance_actino = 0.00005
+spread_chance_alpha = 0.00005
+spread_chance_ciliad = 0.00002
+b_cyano = 0.05
+b_algae = 0.05
+b_het = 0.3
+b_nitroso = 0.05
+b_nitox = 0.05
+b_deno = 0.1
+b_actino = 0.05
+b_alpha = 0.05
+k_contrast = 2.0
+survival_threshold_cyano = 0.0005
+survival_threshold_algae = 0.0005
+survival_threshold_het = 0.0002
+survival_threshold_nitroso = 0.0002
+survival_threshold_nitox = 0.0002
+survival_threshold_deno = 0.0005
+survival_threshold_actino = 0.0002
+survival_threshold_alpha = 0.0002
+D_co2 = 0.05
+D_organic = 0.02
+D_ammonia = 0.008
+D_oxygen = 0.02
+D_nitrite = 0.01
+D_nitrate = 0.001
+D_ph = 0.0005
+decay_organic = 0.0015
+decay_ammonia = 0.000005
+decay_oxygen = 0.00001
+decay_nitrite = 0.000005
+decay_nitrate = 0.0000005  # Reduced from 0.000001 to allow nitrate accumulation
+co2_replenish = 0.020
+oxygen_trickle = 0.00002
+het_threshold = 0.002
+nitroso_threshold = 0.001
+nitox_threshold = 0.001
+deno_threshold = 0.001
+organic_carrying_capacity = 0.001
+ammonia_carrying_capacity = 0.0005
+nitrite_carrying_capacity = 0.0005
+nitrate_carrying_capacity = 0.002
+max_dormant_steps = 50
+max_high_substrate_steps = 20
+efficiency_cap = 0.7
+nutrient_sink = 0.000005
+contrast_threshold = 0.005
+dormancy_oxygen_threshold = 0.0001
+reactivation_oxygen_threshold = 0.001
+
+# Seed organic patches
+organic[12:16, 12:16] = 0.030
+organic[55:59, 55:59] = 0.030
+organic[87:91, 87:91] = 0.030
+
+# Kernel for neighbor counting
+kernel = np.ones((3, 3))
+kernel[1, 1] = 0
+
+# Protection regions
+cyano_protection = np.zeros((N, N), dtype=bool)
+algae_protection = np.zeros((N, N), dtype=bool)
+cyano_protection[52:67, 52:67] = True
+algae_protection[80:95, 80:95] = True
+
+# Protection zones
+het_actino_safe_zone = np.zeros((N, N), dtype=bool)
+het_actino_safe_zone[20:25, 20:25] = True
+het_actino_safe_zone[100:105, 100:105] = True
+alpha_safe_zone = np.zeros((N, N), dtype=bool)
+alpha_safe_zone[60:65, 60:65] = True
+
+# Laplacian for diffusion
+def laplacian(field):
+    return (
+        -4 * field +
+        np.roll(field, 1, axis=0) + np.roll(field, -1, axis=0) +
+        np.roll(field, 1, axis=1) + np.roll(field, -1, axis=1)
+    )
+
+# TFT Logic Function
+def apply_tft_logic(t, bacteria, organic, organic_prod, ammonia, ammonia_prod, co2, light, dom_refractory, ph, contrast_cyano, contrast_oxygen, contrast_nitrate, siderophore, harmonic_pulse, kernel):
+    new_bacteria = bacteria.copy()
+    gradient_field = np.gradient(harmonic_pulse(t))
+    gradient_intensity = np.sqrt(gradient_field[0]**2 + gradient_field[1]**2)
+    cyano_stress = gradient_intensity > 0.4
+    cyano_density = convolve2d((bacteria == CYANO).astype(int), kernel, mode='same', boundary='wrap')
+    cyano_density_stress = cyano_density > 5
+    if np.any(cyano_stress & cyano_density_stress):
+        death_chance = np.random.rand(N, N)
+        new_bacteria[(bacteria == CYANO) & (death_chance < 0.4) & cyano_stress & cyano_density_stress] = EMPTY
+
+    organic_leakage_mask = (light > 0.9) & (co2 > 0.08)
+    organic[organic_leakage_mask] += 0.0005
+    organic_prod += np.sum(organic_leakage_mask) * 0.0005
+
+    ammonia_pulse = 0.0008 + 0.0002 * harmonic_pulse(t)
+    ammonia_pulse_mask = (bacteria == CYANO) & (light > 0.6) & (co2 > 0.05)
+    ammonia[ammonia_pulse_mask] += ammonia_pulse[ammonia_pulse_mask]
+    ammonia_prod += np.sum(ammonia_pulse[ammonia_pulse_mask])
+
+    if len(contrast_cyano) >= 10:
+        decay_rate = np.mean(np.diff(contrast_cyano[-10:]))
+        if decay_rate < 0:
+            organic += dom_refractory * 0.1
+
+    pH_phase = harmonic_pulse(t) * (light > 0.6) * (organic > 0.0001)
+    ph += 0.01 * pH_phase * np.exp(-np.abs(ph - 7.0))
+
+    if len(contrast_oxygen) > 0 and len(contrast_nitrate) > 0:
+        Λ_micro = harmonic_pulse(t)
+        siderophore += Λ_micro * (
+            (contrast_oxygen[-1] < 0.002) * 0.0001 +
+            (contrast_nitrate[-1] < 0.0001) * 0.00005
+        )
+
+    return new_bacteria, organic, organic_prod, ammonia, ammonia_prod, ph, siderophore
+
+# Main simulation loop
+try:
+    for t in range(timesteps):
+        # Initialize counters
+        cyano_growth = 0
+        cyano_death = 0
+        algae_growth = 0
+        algae_death = 0
+        het_growth = 0
+        het_death = 0
+        nitroso_growth = 0
+        nitroso_death = 0
+        nitox_growth = 0
+        nitox_death = 0
+        deno = 0
+        deno_death = 0
+        actino_growth = 0
+        actino_death = 0
+        alpha_growth = 0
+        alpha_death = 0
+        ciliad_growth = 0
+        ciliad_death = 0
+        organic_prod = 0
+        organic_cons = 0
+        ammonia_prod = 0
+        ammonia_cons = 0
+        nitrite_prod = 0
+        nitrite_cons = 0
+        nitrate_prod = 0
+        nitrate_cons = 0
+        oxygen_prod = 0
+        oxygen_cons = 0
+        co2_prod = 0
+        co2_cons = 0
+        total_deaths = np.zeros((N, N), dtype=int)
+
+        # Compute population counts
+        cyano_count = np.sum(bacteria == CYANO)
+        algae_count = np.sum(bacteria == ALGAE)
+        het_count = np.sum(bacteria == HET)
+        nitroso_count = np.sum(bacteria == NITROSO)
+        nitox_count = np.sum(bacteria == NITOX)
+        deno_count = np.sum(bacteria == DENO)
+        actino_count = np.sum(bacteria == ACTINO)
+        alpha_count = np.sum(bacteria == ALPHA)
+        ciliad_count = np.sum(bacteria == CILIAD)
+
+        # Harmonic light modulation
+        light = 0.5 + 0.3 * np.sin(0.4 * np.arange(N)[:, None] + 0.04 * t + 4.0) * np.cos(0.4 * np.arange(N)[None, :] + 0.04 * t + 4.0)
+        depth_gradient = 0.5 + 0.5 / (1 + np.exp((np.arange(N) - 62.5) / 12.5))
+        light *= depth_gradient[:, None]
+        light *= 0.75 + 0.25 * np.cos(np.linspace(0, 2 * np.pi, N))[None, :]
+        light += harmonic_pulse(t) * 0.1
+
+        # Apply depth-based light reduction
+        light[depth_layer == 1] *= 0.7
+        light[depth_layer == 2] *= 0.4
+        light[depth_layer == 3] = 0.0
+
+        light = np.clip(light, 0, 1.2)
+
+        # Apply depth-driven gradients
+        oxygen[soil_zone] *= 0.01
+        organic[soil_zone] += 0.001
+
+        # Emergent bloom logic
+        if np.mean(co2) > 0.1 and np.mean(ammonia) > 0.04:
+            bloom_phase = "peak"
+        elif np.mean(oxygen) < 0.002:
+            bloom_phase = "decline"
+        else:
+            bloom_phase = "growth"
+
+        organic_injection_factor = 1.5 if bloom_phase == "growth" else 0.7 if bloom_phase == "decline" else 1.0
+        ammonia_injection_factor = 1.5 if bloom_phase == "growth" else 0.7 if bloom_phase == "decline" else 1.0
+
+        # Oxygen collapse to promote DENO, suppress CYANO
+        if len(contrast_oxygen) >= 5 and np.mean(contrast_oxygen[-5:]) > 0.05 and np.mean(biofilm) > 0.03:
+            oxygen *= 0.8
+
+        # Micronutrient dynamics
+        micronutrient += dt * (D_micronutrient * laplacian(micronutrient) - nutrient_sink)
+        micronutrient += ammonia * 0.001
+        if len(contrast_oxygen) > 0 and contrast_oxygen[-1] < 0.002:
+            micronutrient += harmonic_pulse(t) * 0.0001
+
+        # Siderophore dynamics
+        micronutrient += dt * (D_micronutrient * laplacian(siderophore))
+        siderophore = np.clip(siderophore, 0, 0.001)
+        micronutrient = np.clip(micronutrient, 0, 0.001)
+
+        # Semi-refractory organic pool
+        dom_refractory = np.clip(organic * 0.5, 0, 1.0)
+        organic -= dom_refractory * 0.15
+
+        # Organic leakage
+        organic[~soil_zone] += 0.0005
+
+        # Diffusion
+        organic_stress = np.mean(contrast_organic[-10:]) if len(contrast_organic) >= 10 else 0
+        ammonia_stress = np.mean(contrast_ammonia[-10:]) if len(contrast_ammonia) >= 10 else 0
+        nitrite_stress = np.mean(contrast_nitrite[-10:]) if len(contrast_nitrite) >= 10 else 0
+        nitrate_stress = np.mean(contrast_nitrate[-10:]) if len(contrast_nitrate) >= 10 else 0
+        oxygen_stress = np.mean(contrast_oxygen[-10:]) if len(contrast_oxygen) >= 10 else 0
+
+        organic_decay_factor = decay_organic * (1 + 2 * max(0, organic_stress - contrast_threshold))
+        ammonia_decay_factor = decay_ammonia * (1 + 2 * max(0, ammonia_stress - contrast_threshold))
+        nitrite_decay_factor = decay_nitrite * (1 + 2 * max(0, nitrite_stress - contrast_threshold))
+        nitrate_decay_factor = decay_nitrate * (1 + 2 * max(0, nitrate_stress - contrast_threshold))
+        oxygen_decay_factor = decay_oxygen * (1 + 2 * max(0, oxygen_stress - contrast_threshold))
+
+        D_oxygen_eff = D_oxygen * (1 - 0.2 * biofilm)
+        D_nitrate_eff = D_nitrate
+
+        carbon_sink = np.maximum(0, co2 - 0.1) * 0.01
+        co2 -= carbon_sink
+
+        co2 += dt * (D_co2 * laplacian(co2) + co2_replenish - nutrient_sink)
+        organic += dt * (D_organic * (1 - 0.2 * biofilm) * laplacian(organic) - organic_decay_factor * organic - nutrient_sink)
+        ammonia += dt * (D_ammonia * (1 - 0.2 * biofilm) * laplacian(ammonia) - ammonia_decay_factor * ammonia - nutrient_sink)
+        nitrite += dt * (D_nitrite * (1 - 0.2 * biofilm) * laplacian(nitrite) - nitrite_decay_factor * nitrite - nutrient_sink)
+        nitrate += dt * (D_nitrate_eff * laplacian(nitrate) - nitrate_decay_factor * nitrate - nutrient_sink)
+        nitrate = np.clip(nitrate, 0, 0.005)  # Increased cap from 0.002 to 0.005
+
+        oxygen += dt * (D_oxygen_eff * laplacian(oxygen) - oxygen_decay_factor * oxygen + oxygen_trickle - nutrient_sink)
+        oxygen = np.clip(oxygen, 0, 0.05)
+
+        # pH dynamics with recursive stabilizer
+        ph += dt * (
+            D_ph * laplacian(ph)
+            + 0.02 * (co2 - 0.05)
+            - 0.04 * ammonia  # Increased influence of ammonia
+            + 0.08 * nitrate  # Increased influence of nitrate
+            + 0.015 * organic
+            - 0.10 * (ph - 7.0)  # Increased damping to 0.10
+            + 0.05 * np.sin(t / 200.0)
+            + 0.02 * np.sin(t / 50.0) * (nitrate > 0.002)
+        )
+        # Add recursive pH stabilizer
+        ph_swing = np.abs(ph - np.mean(ph))
+        ph_damp = np.where(ph_swing > 0.3, -0.05 * ph_swing, 0)
+        ph += ph_damp
+
+        if bloom_phase == "decline":
+            ph -= 0.05
+        ph = np.clip(ph, 6.7, 7.3)
+
+        co2 = np.clip(co2, 0, None)
+        organic = np.clip(organic, 0, 5)
+        ammonia = np.clip(ammonia, 0, 5)
+        nitrite = np.clip(nitrite, 0, 5)
+
+        # Nutrient flux from soil
+        ammonia[soil_zone] += 0.000002
+        nitrite[soil_zone] += 0.00005
+        nitrate[soil_zone] += 0.0001
+
+        # Contrast-aware feedback
+        if len(contrast_oxygen) > 0 and contrast_oxygen[-1] < 0.002:
+            co2_replenish *= 0.5
+            decay_organic *= 0.5
+
+        # Biofilm-driven O₂ suppression
+        oxygen = np.where((biofilm == 1) & (oxygen > 0.0008), oxygen * 0.9, oxygen)
+
+        # Vectorized Biofilm formation
+        new_biofilm = np.zeros_like(biofilm)
+        for b_type in [CYANO, HET, NITROSO, DENO, NITOX, ALGAE, ACTINO, ALPHA, CILIAD]:
+            mask = (bacteria == b_type).astype(int)
+            neighbor_count = convolve2d(mask, kernel, mode='same', boundary='wrap')
+            new_biofilm = np.where(mask & (neighbor_count >= 3), 1, new_biofilm)
+        total_biofilm = np.sum(new_biofilm)
+        if total_biofilm > 0.10 * N * N:
+            death_chance = np.random.rand(N, N)
+            new_biofilm = np.where(new_biofilm & (death_chance < 0.05), 0, new_biofilm)
+        # Biofilm regulation based on contrast
+        if len(contrast_cyano) >= 5 and np.mean(contrast_cyano[-5:]) < 0.001:
+            new_biofilm[new_biofilm == 1] = np.random.choice([0, 1], size=new_biofilm.shape, p=[0.2, 0.8])[new_biofilm == 1]
+        biofilm = new_biofilm
+
+        # Dynamic spread limits
+        stress_factor = 1.0
+        if len(contrast_oxygen) >= 5:
+            stress_factor = max(0.5, 1 - np.mean(contrast_oxygen[-5:]) + harmonic_pulse(t).mean())
+        cyano_limit = int(2200 * stress_factor)
+        algae_limit = int(1200 * stress_factor)
+        het_limit = int(100 * stress_factor)
+        nitroso_limit = int(312 * stress_factor)
+        nitox_limit = int(312 * stress_factor)
+        deno_limit = int(450 * stress_factor)
+        actino_limit = int(30 * stress_factor)
+        alpha_limit = int(50 * stress_factor)
+        ciliad_limit = int(50 * stress_factor)
+
+        spread_limits = {
+            CYANO: max(25, cyano_limit - cyano_count),
+            ALGAE: max(25, algae_limit - algae_count),
+            HET: max(29, het_limit - het_count),
+            NITROSO: max(1, nitroso_limit - nitroso_count),
+            NITOX: max(1, nitox_limit - nitox_count),
+            DENO: max(1, deno_limit - deno_count),
+            ACTINO: max(1, actino_limit - actino_count),
+            ALPHA: max(1, alpha_limit - alpha_count),
+            CILIAD: max(22, ciliad_limit - ciliad_count)
+        }
+
+        # Count neighbors
+        dormant_mask = np.isin(bacteria, [DORMANT_CYANO, DORMANT_ALGAE, DORMANT_DENO]).astype(int)
+        dormant_neighbors = convolve2d(dormant_mask, kernel, mode='same', boundary='wrap')
+        neighbor_counts = convolve2d((bacteria != EMPTY).astype(int), kernel, mode='same', boundary='wrap')
+        cyano_algae_neighbors = convolve2d(np.isin(bacteria, [CYANO, ALGAE]).astype(int), kernel, mode='same', boundary='wrap')
+        nitrifier_neighbors = convolve2d(np.isin(bacteria, [NITROSO, NITOX]).astype(int), kernel, mode='same', boundary='wrap')
+        prey_neighbors = convolve2d(np.isin(bacteria, [CYANO, ALGAE]).astype(int), kernel, mode='same', boundary='wrap')
+        het_neighbors = convolve2d((bacteria == HET).astype(int), kernel, mode='same', boundary='wrap')
+
+        # Contrast-aware growth suppression
+        contrast_stress = np.mean(contrast_organic[-10:]) if len(contrast_organic) >= 10 else 0
+        spread_modifier = np.exp(-10 * contrast_stress) * (1 + harmonic_pulse(t))
+
+        # Dynamic CYANO allelopathy penalty
+        allelopathy_base = np.ones((N, N))
+        cyano_crowding = convolve2d((bacteria == CYANO).astype(int), kernel, mode='same', boundary='wrap')
+        allelopathy_strength = np.clip((cyano_crowding - 2) / 4.0, 0, 1)
+        allelopathy_pulse = harmonic_pulse(t)
+        allelopathy_penalty = 1 - 0.3 * allelopathy_strength * (light > 0.8) * (allelopathy_pulse > 0)
+        allelopathy_penalty_algae = 1 - 0.2 * allelopathy_strength * (light > 0.8) * (allelopathy_pulse > 0)
+
+        # Vectorized Bacterial spread
+        empty_cells = (bacteria == EMPTY) & (~inert_mask)
+        new_bacteria = np.copy(bacteria)
+
+        # Spread logic
+        biofilm_bonus = np.where(biofilm == 1, 1.1, 1.0)
+        spread_chance_map = np.random.rand(N, N)
+
+        co2_penalty = np.where(co2 < 0.0005, 0.7, 1.0)
+        light_penalty = np.where(light < 0.5 * (1 + harmonic_pulse(t)), 0.5, 1.0)
+        biofilm_penalty = np.where(biofilm == 1, 0.9, 1.0)
+
+        dormancy_contagion = np.where(dormant_neighbors >= 3, 0.5, 1.0)
+
+        cyano_algae_density_penalty = np.where(cyano_algae_neighbors > 5, 0.4, 1.0)
+
+        grazing_penalty = 1.0 if cyano_count < 300 else 0.5
+
+        metal_memory_boost = np.where(metal_memory > metal_memory_threshold, 1.5, 1.0)
+
+        # CYANO spread
+        co2_limitation_penalty = np.where(co2 < (0.03 + 0.01 * harmonic_pulse(t)), 0.5, 1.0)
+        cyano_oxygen_boost = np.minimum(oxygen * 20, 2.0)
+        effective_spread_cyano = (spread_chance_cyano * (1 - 0.5 * memory) * spread_modifier * co2_penalty * light_penalty *
+                                  biofilm_penalty * dormancy_contagion * cyano_algae_density_penalty * allelopathy_penalty *
+                                  grazing_penalty * co2_limitation_penalty)
+        cyano_spread = (empty_cells & (co2 > growth_threshold_cyano * (1 + harmonic_pulse(t))) &
+                        (spread_chance_map < effective_spread_cyano * light * cyano_oxygen_boost * biofilm_bonus) &
+                        (~soil_zone))
+        cyano_spread &= ~het_actino_safe_zone
+        cyano_spread &= ~alpha_safe_zone
+        cyano_spread_cells = np.where(cyano_spread)
+        if len(cyano_spread_cells[0]) > spread_limits[CYANO]:
+            indices = np.random.choice(len(cyano_spread_cells[0]), spread_limits[CYANO], replace=False)
+            cyano_spread = np.zeros_like(cyano_spread, dtype=bool)
+            cyano_spread[cyano_spread_cells[0][indices], cyano_spread_cells[1][indices]] = True
+        new_bacteria[cyano_spread] = CYANO
+
+        # ALGAE spread
+        algae_oxygen_boost = np.minimum(oxygen * 20, 2.0)
+        effective_spread_algae = spread_chance_algae * (1 - 0.5 * memory) * spread_modifier * co2_penalty * light_penalty * biofilm_penalty * dormancy_contagion * cyano_algae_density_penalty * allelopathy_penalty_algae
+        algae_spread = empty_cells & (co2 > growth_threshold_algae * (1 + harmonic_pulse(t))) & (light > 0.6) & (spread_chance_map < effective_spread_algae * light * algae_oxygen_boost * biofilm_bonus) & (~soil_zone)
+        algae_spread &= ~het_actino_safe_zone
+        algae_spread &= ~alpha_safe_zone
+        algae_spread_cells = np.where(algae_spread)
+        if len(algae_spread_cells[0]) > spread_limits[ALGAE]:
+            indices = np.random.choice(len(algae_spread_cells[0]), spread_limits[ALGAE], replace=False)
+            algae_spread = np.zeros_like(algae_spread, dtype=bool)
+            algae_spread[algae_spread_cells[0][indices], algae_spread_cells[1][indices]] = True
+        new_bacteria[algae_spread] = ALGAE
+
+        # HET spread with stronger density-dependent death
+        competition_penalty = np.where(cyano_algae_neighbors > 0, 0.5, 1.0)  # Increased penalty to 0.5
+        het_crowding_penalty = np.where(het_neighbors > 4, 0.05, 1.0)  # Stronger penalty
+        effective_spread_het = spread_chance_het * biofilm_bonus * (1 - memory) * spread_modifier * (1 - biofilm) * competition_penalty * het_crowding_penalty
+        het_spread = empty_cells & (organic > growth_threshold_het * (1 + harmonic_pulse(t))) & (spread_chance_map < effective_spread_het) & (memory < 0.5) & (light < 0.7)
+        het_spread &= ~(cyano_protection | algae_protection)
+        het_spread_cells = np.where(het_spread)
+        if len(het_spread_cells[0]) > spread_limits[HET]:
+            indices = np.random.choice(len(het_spread_cells[0]), spread_limits[HET], replace=False)
+            het_spread = np.zeros_like(het_spread, dtype=bool)
+            het_spread[het_spread_cells[0][indices], het_spread_cells[1][indices]] = True
+        new_bacteria[het_spread] = HET
+        high_substrate_steps[het_spread] = 0
+        # Density-dependent death for HET
+        het_density = convolve2d((bacteria == HET).astype(int), kernel, mode='same', boundary='wrap')
+        death_chance = np.random.rand(N, N)
+        new_bacteria[(bacteria == HET) & (het_density > 5) & (death_chance < 0.20)] = EMPTY  # Increased death probability to 0.20
+
+        # NITROSO spread
+        nitroso_spread = empty_cells & (ammonia > growth_threshold_nitroso * (1 + harmonic_pulse(t))) & (spread_chance_map < spread_chance * np.minimum(oxygen * 100, 1.0) * (1 - np.abs(light - 0.5)) * 1.5 * biofilm_bonus * (1 - memory) * spread_modifier * metal_memory_boost) & (nitrite < 0.005) & (ammonia < 0.070)
+        nitroso_spread &= ~(cyano_protection | algae_protection)
+        nitroso_spread_cells = np.where(nitroso_spread)
+        if len(nitroso_spread_cells[0]) > spread_limits[NITROSO]:
+            indices = np.random.choice(len(nitroso_spread_cells[0]), spread_limits[NITROSO], replace=False)
+            nitroso_spread = np.zeros_like(nitroso_spread, dtype=bool)
+            nitroso_spread[nitroso_spread_cells[0][indices], nitroso_spread_cells[1][indices]] = True
+        new_bacteria[nitroso_spread] = NITROSO
+        high_substrate_steps[nitroso_spread] = 0
+
+        # NITOX spread
+        nitox_spread = empty_cells & (nitrite > growth_threshold_nitox * (1 + harmonic_pulse(t))) & (oxygen < 0.01) & (spread_chance_map < spread_chance * np.minimum(oxygen * 100, 1.0) * (1 - np.abs(light - 0.5)) * 1.5 * biofilm_bonus * (1 - memory) * spread_modifier) & (nitrite > 0.0002)
+        nitox_spread &= ~(cyano_protection | algae_protection)
+        nitox_spread_cells = np.where(nitox_spread)
+        if len(nitox_spread_cells[0]) > spread_limits[NITOX]:
+            indices = np.random.choice(len(nitox_spread_cells[0]), spread_limits[NITOX], replace=False)
+            nitox_spread = np.zeros_like(nitox_spread, dtype=bool)
+            nitox_spread[nitox_spread_cells[0][indices], nitox_spread_cells[1][indices]] = True
+        new_bacteria[nitox_spread] = NITOX
+        high_substrate_steps[nitox_spread] = 0
+
+        # DENO spread
+        deno_spread_bonus = np.where(nitrifier_neighbors >= 2, 1.2, 1.0)
+        effective_spread_deno = spread_chance_deno * (1 - memory) * spread_modifier * deno_spread_bonus * metal_memory_boost
+        deno_spread = empty_cells & (nitrate > growth_threshold_deno * (1 + harmonic_pulse(t))) & (oxygen < 0.002) & (spread_chance_map < effective_spread_deno)
+        deno_spread_cells = np.where(deno_spread)
+        if len(deno_spread_cells[0]) > spread_limits[DENO]:
+            indices = np.random.choice(len(deno_spread_cells[0]), spread_limits[DENO], replace=False)
+            deno_spread = np.zeros_like(deno_spread, dtype=bool)
+            deno_spread[deno_spread_cells[0][indices], deno_spread_cells[1][indices]] = True
+        new_bacteria[deno_spread] = DENO
+        high_substrate_steps[deno_spread] = 0
+
+        # ACTINO spread
+        actino_inhibition = 1 - (cyano_count + algae_count) / (N * N * 0.1)  # Adjusted denominator to 0.1 (1,562.5), allowing growth
+        actino_inhibition = max(0, min(1, actino_inhibition))
+        effective_spread_actino = spread_chance_actino * (1 - memory) * spread_modifier * actino_inhibition
+        actino_spread = empty_cells & (organic > growth_threshold_actino * (1 + harmonic_pulse(t))) & (spread_chance_map < effective_spread_actino)
+        actino_spread &= ~(cyano_protection | algae_protection | alpha_safe_zone)
+        actino_spread_cells = np.where(actino_spread)
+        if len(actino_spread_cells[0]) > spread_limits[ACTINO]:
+            indices = np.random.choice(len(actino_spread_cells[0]), spread_limits[ACTINO], replace=False)
+            actino_spread = np.zeros_like(actino_spread, dtype=bool)
+            actino_spread[actino_spread_cells[0][indices], actino_spread_cells[1][indices]] = True
+        new_bacteria[actino_spread] = ACTINO
+        high_substrate_steps[actino_spread] = 0
+
+        # ALPHA spread
+        alpha_modifier = 1 + min((ammonia.mean() + nitrite.mean()) * 200, 2.0) + 0.5 * harmonic_pulse(t)  # Reduced multiplier from 600 to 200, cap from 4.0 to 2.0
+        alpha_modifier = np.clip(alpha_modifier, 0, 3)  # Reduced max from 5 to 3
+        competition_penalty_alpha = np.where(cyano_algae_neighbors > 0, 0.5, 1.0)  # Added competition penalty
+        effective_spread_alpha = spread_chance_alpha * (1 - memory) * spread_modifier * alpha_modifier * competition_penalty_alpha
+        alpha_spread = empty_cells & (organic > growth_threshold_alpha * (1 + harmonic_pulse(t))) & (spread_chance_map < effective_spread_alpha) & (~soil_zone)
+        alpha_spread &= ~(cyano_protection | algae_protection | het_actino_safe_zone)
+        alpha_spread_cells = np.where(alpha_spread)
+        if len(alpha_spread_cells[0]) > spread_limits[ALPHA]:
+            indices = np.random.choice(len(alpha_spread_cells[0]), spread_limits[ALPHA], replace=False)
+            alpha_spread = np.zeros_like(alpha_spread, dtype=bool)
+            alpha_spread[alpha_spread_cells[0][indices], alpha_spread_cells[1][indices]] = True
+        new_bacteria[alpha_spread] = ALPHA
+        high_substrate_steps[alpha_spread] = 0
+
+        # CILIAD spread
+        effective_spread_ciliad = spread_chance_ciliad
+        ciliad_spread = (bacteria == EMPTY) & (organic > 0.001 * (1 + harmonic_pulse(t))) & (spread_chance_map < effective_spread_ciliad)
+        ciliad_spread_cells = np.where(ciliad_spread)
+        if len(ciliad_spread_cells[0]) > spread_limits[CILIAD]:
+            indices = np.random.choice(len(ciliad_spread_cells[0]), spread_limits[CILIAD], replace=False)
+            ciliad_spread = np.zeros_like(ciliad_spread, dtype=bool)
+            ciliad_spread[ciliad_spread_cells[0][indices], ciliad_spread_cells[1][indices]] = True
+        new_bacteria[ciliad_spread] = CILIAD
+
+        bacteria = new_bacteria
+        bacteria[inert_mask] = EMPTY
+
+        # DOM and NO3- release
+        if cyano_death > 0:
+            death_mask = (bacteria == CYANO) & (new_bacteria == EMPTY)
+            organic[death_mask] += 0.002 * cyano_death / (N * N)
+            nitrate[death_mask] += 0.001 * cyano_death / (N * N)
+        if algae_death > 0:
+            death_mask = (bacteria == ALGAE) & (new_bacteria == EMPTY)
+            organic[death_mask] += 0.002 * algae_death / (N * N)
+            nitrate[death_mask] += 0.0005 * algae_death / (N * N)
+        if alpha_count > 0:
+            death_mask = (bacteria == ALPHA) & (new_bacteria == EMPTY)
+            nitrate[death_mask] += 0.001 * alpha_count / (N * N)
+
+        # Compute ContrastIndex
+        contrast_cyano.append(abs(cyano_growth - cyano_death) / (N * N))
+        contrast_algae.append(abs(algae_growth - algae_death) / (N * N))
+        contrast_het.append(abs(het_growth - het_death) / (N * N))
+        contrast_nitroso.append(abs(nitroso_growth - nitroso_death) / (N * N))
+        contrast_nitox.append(abs(nitox_growth - nitox_death) / (N * N))
+        contrast_deno.append(abs(deno - deno_death) / (N * N))
+        contrast_actino.append(abs(actino_growth - actino_death) / (N * N))
+        contrast_alpha.append(abs(alpha_growth - alpha_death) / (N * N))
+        contrast_ciliad.append(abs(ciliad_growth - ciliad_death) / (N * N))
+        contrast_organic.append(abs(organic_prod - organic_cons) / (N * N))
+        contrast_ammonia.append(abs(ammonia_prod - ammonia_cons) / (N * N))
+        contrast_nitrite.append(abs(nitrite_prod - nitrite_cons) / (N * N))
+        contrast_nitrate.append(abs(nitrate_prod - nitrate_cons) / (N * N))
+        contrast_oxygen.append(abs(oxygen_prod - oxygen_cons) / (N * N))
+        contrast_co2.append(abs(co2_prod - co2_cons) / (N * N))
+
+        # Recursive metric feedback: Update memory based on contrast_cyano gradient
+        if len(contrast_cyano) > 1:
+            memory += 0.05 * np.abs(np.gradient(contrast_cyano)[-1])
+
+        # Apply TFT logic
+        if len(contrast_cyano) > 0:  # Only apply after some data is collected
+            bacteria, organic, organic_prod, ammonia, ammonia_prod, ph, siderophore = apply_tft_logic(
+                t, bacteria, organic, organic_prod, ammonia, ammonia_prod, co2, light, dom_refractory, ph,
+                contrast_cyano, contrast_oxygen, contrast_nitrate, siderophore, harmonic_pulse, kernel
+            )
+
+        # Log and store data for graphing
+        if t in graph_steps:
+            log_msg = (f'Step {t}: CYANO={np.sum(bacteria == CYANO)}, ALGAE={np.sum(bacteria == ALGAE)}, '
+                       f'HET={np.sum(bacteria == HET)}, NITROSO={np.sum(bacteria == NITROSO)}, NITOX={np.sum(bacteria == NITOX)}, DENO={np.sum(bacteria == DENO)}, '
+                       f'ACTINO={np.sum(bacteria == ACTINO)}, ALPHA={np.sum(bacteria == ALPHA)}, CILIAD={np.sum(bacteria == CILIAD)}, '
+                       f'CO2={co2.mean():.4f}, Biofilm={biofilm.mean():.4f}, Organic={organic.mean():.4f}, '
+                       f'Max Organic={np.max(organic):.4f}, NH3={ammonia.mean():.4f}, NO2-={nitrite.mean():.4f}, NO3-={nitrate.mean():.4f}, O2={oxygen.mean():.4f}, pH={ph.mean():.2f}')
+            log_messages.append(log_msg)
+            print(log_msg)
+
+            graph_data['CYANO'].append(np.sum(bacteria == CYANO))
+            graph_data['ALGAE'].append(np.sum(bacteria == ALGAE))
+            graph_data['HET'].append(np.sum(bacteria == HET))
+            graph_data['NITROSO'].append(np.sum(bacteria == NITROSO))
+            graph_data['NITOX'].append(np.sum(bacteria == NITOX))
+            graph_data['DENO'].append(np.sum(bacteria == DENO))
+            graph_data['ACTINO'].append(np.sum(bacteria == ACTINO))
+            graph_data['ALPHA'].append(np.sum(bacteria == ALPHA))
+            graph_data['CILIAD'].append(np.sum(bacteria == CILIAD))
+            graph_data['Steps'].append(t)
+
+        # Store bacteria grid for spatial plotting
+        if t in spatial_plot_steps:
+            spatial_data[t] = bacteria.copy()
+
+except KeyboardInterrupt:
+    print("Simulation interrupted by user.")
+except Exception as e:
+    print(f"Simulation failed with error: {e}")
+finally:
+    # Write logs to a file
+    with open('simulation_logs.txt', 'w') as f:
+        for msg in log_messages:
+            f.write(msg + '\n')
+
+    # Spatial plotting
+    fig, axes = plt.subplots(len(spatial_plot_steps), len(['CYANO', 'ALGAE', 'HET', 'NITROSO', 'NITOX', 'DENO', 'ACTINO', 'ALPHA', 'CILIAD']), figsize=(20, 10), constrained_layout=True)
+    microbes = ['CYANO', 'ALGAE', 'HET', 'NITROSO', 'NITOX', 'DENO', 'ACTINO', 'ALPHA', 'CILIAD']
+    microbe_ids = [CYANO, ALGAE, HET, NITROSO, NITOX, DENO, ACTINO, ALPHA, CILIAD]
+
+    for i, step in enumerate(spatial_plot_steps):
+        for j, (microbe, microbe_id) in enumerate(zip(microbes, microbe_ids)):
+            ax = axes[i, j]
+            bacteria_grid = spatial_data.get(step, np.zeros((N, N), dtype=int))
+            if not isinstance(bacteria_grid, np.ndarray):
+                bacteria_grid = np.zeros((N, N), dtype=int)
+            presence = (bacteria_grid == microbe_id).astype(int)
+            im = ax.imshow(presence, cmap='viridis', vmin=0, vmax=1)
+            if i == 0:
+                ax.set_title(microbe)
+            if j == 0:
+                ax.set_ylabel(f'Step {step}')
+            ax.set_xticks([])
+            ax.set_yticks([])
+            plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label='Presence')
+
+    plt.savefig('spatial_distribution.png')
+    plt.show()
+
+    # Plot population dynamics over time (line plot)
+    plt.figure(figsize=(10, 6))
+    for microbe in ['CYANO', 'ALGAE', 'HET', 'NITROSO', 'NITOX', 'DENO', 'ACTINO', 'ALPHA', 'CILIAD']:
+        plt.plot(graph_data['Steps'], graph_data[microbe], label=microbe, marker='o')
+    plt.xlabel('Timestep')
+    plt.ylabel('Population')
+    plt.title('Microbe Population Dynamics Over Time')
+    plt.legend()
+    plt.grid(True)
+    plt.savefig('population_dynamics.png')
+    plt.show()
